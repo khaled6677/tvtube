@@ -2,6 +2,7 @@ package com.example.tvtube;
 
 import android.app.Activity;
 import android.os.Bundle;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
 import android.view.Gravity;
@@ -20,6 +21,51 @@ public class MainActivity extends Activity {
     private TextView message;
     private Button retry;
     private boolean failed;
+    private ProgressBar spinner;
+
+    // يطلب من الصفحة دقة 1920x1080
+    private static final String FULL_HD = "(function(){try{"
+            + "Object.defineProperty(screen,'width',{get:function(){return 1920}});"
+            + "Object.defineProperty(screen,'height',{get:function(){return 1080}});"
+            + "var m=document.querySelector('meta[name=viewport]');"
+            + "if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}"
+            + "m.content='width=1920';window.dispatchEvent(new Event('resize'));"
+            + "}catch(e){}})();";
+
+    // يظهر حلقة التحميل عندما يتوقف الفيديو للتخزين المؤقت
+    private static final String WATCH_VIDEO = "(function(){if(window.tvWatch)return;window.tvWatch=1;"
+            + "document.addEventListener('waiting',function(){TvApp.buffering(true)},true);"
+            + "['playing','canplay','pause','ended','emptied','error'].forEach(function(n){"
+            + "document.addEventListener(n,function(){TvApp.buffering(false)},true)});})();";
+
+    public class Bridge {
+        @JavascriptInterface
+        public void buffering(final boolean on) {
+            runOnUiThread(new Runnable() {
+                public void run() { spinner.setVisibility(on ? View.VISIBLE : View.GONE); }
+            });
+        }
+    }
+
+    // لا نخفي شاشة البداية حتى ترسم الصفحة محتواها (أو بعد 15 ثانية)
+    private void waitForContent(final int tries) {
+        web.postDelayed(new Runnable() {
+            public void run() {
+                if (failed) return;
+                web.evaluateJavascript("!!(document.body&&document.body.querySelector('img,video,ytlr-app *'))",
+                        new ValueCallback<String>() {
+                    public void onReceiveValue(String ready) {
+                        if ("true".equals(ready) || tries >= 30) {
+                            splash.setVisibility(View.GONE);
+                            web.requestFocus();
+                        } else {
+                            waitForContent(tries + 1);
+                        }
+                    }
+                });
+            }
+        }, 500);
+    }
 
     private TextView text(String value, int size) {
         TextView t = new TextView(this);
@@ -51,6 +97,9 @@ public class MainActivity extends Activity {
         });
         splash.addView(retry, -2, -2);
         root.addView(splash);
+        spinner = new ProgressBar(this);
+        spinner.setVisibility(View.GONE);
+        root.addView(spinner, new FrameLayout.LayoutParams(160, 160, Gravity.CENTER));
         setContentView(root);
     }
 
@@ -78,7 +127,15 @@ public class MainActivity extends Activity {
         s.setLoadWithOverviewMode(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
 
-        web.setWebChromeClient(new WebChromeClient());
+        web.setWebChromeClient(new WebChromeClient() {
+            // يلغي الصورة الفضية الافتراضية أثناء تحميل الفيديو
+            @Override
+            public Bitmap getDefaultVideoPoster() {
+                return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+            }
+        });
+        web.setBackgroundColor(Color.parseColor("#0F0F0F"));
+        web.addJavascriptInterface(new Bridge(), "TvApp");
         web.setVerticalScrollBarEnabled(false);
         web.setHorizontalScrollBarEnabled(false);
         web.setOnLongClickListener(new View.OnLongClickListener() {
@@ -104,14 +161,23 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageStarted(WebView v, String url, Bitmap icon) {
+                spinner.setVisibility(View.GONE);
+                v.evaluateJavascript(FULL_HD, null);
+            }
+
+            @Override
             public void onPageFinished(WebView v, String url) {
-                splash.postDelayed(new Runnable() {
-                    public void run() {
-                        if (failed) return;
-                        splash.setVisibility(View.GONE);
-                        web.requestFocus();
-                    }
-                }, 2000);
+                v.evaluateJavascript(FULL_HD, null);
+                v.evaluateJavascript(WATCH_VIDEO, null);
+                waitForContent(0);
+            }
+
+            // إذا انهار محرك العرض نعيد بناء الشاشة بدل بقائها سوداء
+            @Override
+            public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail d) {
+                recreate();
+                return true;
             }
         });
         load();
